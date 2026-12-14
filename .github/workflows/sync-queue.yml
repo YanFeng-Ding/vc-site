@@ -38,8 +38,36 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             git commit -m "sync: 队列自动同步 $(date -u +'%Y-%m-%d %H:%M UTC')"
-            git push origin main
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            # 并发保护：后台可能在脚本运行期间写入新队列项，导致裸 push 非快进被拒、
+            # 本次生成的文章全部丢失。先 fetch + rebase，队列冲突时保留远端新入队项。
+            for attempt in 1 2 3; do
+              git fetch origin main
+              if git rebase origin/main; then
+                :
+              else
+                if [ -f .git/rebase-merge ] || [ -d .git/rebase-merge ]; then
+                  # rebase 语义：ours = 远端 upstream（新入队项），theirs = 本次同步（已清空的队列）
+                  git checkout --ours _queue.md 2>/dev/null || true
+                  git add -A
+                  if ! GIT_EDITOR=true git rebase --continue; then
+                    git rebase --abort || true
+                    echo "::error::rebase 冲突无法自动解决"
+                    exit 1
+                  fi
+                else
+                  echo "::error::rebase 失败"
+                  exit 1
+                fi
+              fi
+              if git push origin main; then
+                echo "changed=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              echo "push 重试 $attempt/3"
+              sleep 5
+            done
+            echo "::error::push 失败，本地生成未丢失但需人工介入"
+            exit 1
           fi
       # 关键：本工作流用 GITHUB_TOKEN 推送不会触发 deploy.yml（GitHub 防循环机制），
       # 因此推送成功后必须显式 dispatch 一次，否则 GitHub Pages 会一直停在同步前版本。
